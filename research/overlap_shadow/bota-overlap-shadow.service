@@ -1,0 +1,22 @@
+[Unit]
+Description=Compare BotA overlap outcomes from a read-only signals snapshot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=bota
+WorkingDirectory=/opt/bota-overlap-shadow
+ExecStart=/usr/bin/python3 -B -E -s -m research.overlap_shadow.daily
+StateDirectory=bota-overlap-shadow
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=90
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=-/var/lib/bota -/opt/bota
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
