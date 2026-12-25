@@ -98,6 +98,7 @@ def read_alerts(path: Path, day: str) -> list[dict[str, Any]]:
                         "tp": values[8],
                         "rejected": _truthy(values[10]),
                         "filter_reasons": values[11],
+                        "tier": values[22].strip().upper() if len(values) > 22 else "",
                     }
                 )
     except (OSError, csv.Error):
@@ -135,6 +136,7 @@ def _unique_signals(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         identity = (
             row["pair"],
             row["tf"],
+            row.get("tier", ""),
             row["direction"],
             f"{row['score']:.2f}",
             row["entry"],
@@ -162,7 +164,7 @@ def _pair_display(pair: str) -> str:
 
 def _watcher_cycle_ids(events: list[dict[str, Any]]) -> set[str]:
     cycle_ids = {
-        str(event.get("cycle_id"))
+        str(event.get("cycle_id") or "")
         for event in events
         if event.get("component") == "watcher"
         and event.get("event_type") == "component"
@@ -216,147 +218,62 @@ def _is_weekend(day: str) -> bool:
         return False
 
 
-def _pair_activity_lines(pair_scans: Counter[str], pair_qualified: Counter[str]) -> list[str]:
-    return [
-        f"{_pair_display(pair)} · {pair_scans[pair]} scans · {pair_qualified[pair]} qualified"
-        for pair in PAIRS
-    ]
+def _shadow_summary(day: str, directory: Path) -> str:
+    """Use only the report day's cumulative snapshot. Never expose individual rows."""
+    unavailable = "Shadow study · snapshot unavailable"
+    try:
+        if datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day:
+            return unavailable
+        data = _load_json(directory / f"{day}.json")
+        observed = datetime.fromisoformat(data["observed"])
+        if (observed.tzinfo is None or observed.utcoffset().total_seconds() != 0
+                or observed.date().isoformat() != day
+                or data["start"] != "2026-12-17T18:00:01Z"):
+            return unavailable
+        label = f"Shadow since 17 Dec · as of {observed:%H:%M} UTC"
+        rows, comparison = data["rows"], data["comparison"]
+        if data["state"] == "no_signals" and rows == [] and comparison is None:
+            return label + "\n0 published signals"
+        if data["state"] != "provisional" or not isinstance(rows, list) or not rows:
+            return unavailable
+        groups = comparison["completed_overlap_clusters"]
+        pending = comparison["pending"]
+        blocked = comparison["blocked"]
+        if any(type(n) is not int or not 0 <= n <= len(rows)
+               for n in (groups, pending, blocked)):
+            return unavailable
+        return (label + f"\nCompleted groups: {groups} · {pending} open"
+                f" · {blocked} would be blocked")
+    except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        return unavailable
 
 
-def _session_summary_lines(
-    *,
-    clean_collection: bool,
-    market_closed_expected: bool,
-    qualified: list[dict[str, Any]],
-    delivered_count: int,
-) -> list[str]:
-    if market_closed_expected:
-        return ["Market closed — 0 watcher scans expected; no trading signal evaluation required."]
-    if clean_collection and not qualified:
-        return ["0 signals — market scanned normally; no setup satisfied BotA policy."]
-    if not qualified:
-        return ["No qualified signals recorded; collection evidence is incomplete or requires review."]
-    by_direction = Counter(row["direction"] for row in qualified)
-    lines = [
-        f"{len(qualified)} unique qualified setup(s): "
-        f"{by_direction['BUY']} BUY · {by_direction['SELL']} SELL."
-    ]
-    if delivered_count == 0:
-        lines.append("No Telegram delivery confirmation is present in today's decision ledger.")
-    return lines
-
-
-def _quality_issues(
-    *,
-    online: bool,
-    watcher_cycles: set[str],
-    pair_scans: Counter[str],
-    delivery_failures: int,
-    market_closed_expected: bool,
-) -> list[str]:
-    issues: list[str] = []
-    if not online:
-        issues.append("runtime not proven online")
-    if not market_closed_expected:
-        if not watcher_cycles:
-            issues.append("no market-open watcher completion")
-        missing_pairs = [pair for pair in PAIRS if pair_scans[pair] == 0]
-        if missing_pairs:
-            issues.append("missing pair activity: " + ", ".join(missing_pairs))
-    if delivery_failures:
-        issues.append(f"Telegram delivery failures: {delivery_failures}")
-    return issues
-
-
-def _collection_status(
-    *,
-    day: str,
-    online: bool,
-    pair_scans: Counter[str],
-    watcher_cycles: set[str],
-    delivery_failures: int,
-) -> tuple[bool, bool, bool, str, str]:
-    all_pairs_seen = all(pair_scans[pair] > 0 for pair in PAIRS)
-    zero_pair_activity = all(pair_scans[pair] == 0 for pair in PAIRS)
-    market_closed_expected = (
-        online
-        and _is_weekend(day)
-        and not watcher_cycles
-        and zero_pair_activity
-        and delivery_failures == 0
-    )
-    clean_collection = online and all_pairs_seen and bool(watcher_cycles)
-    if market_closed_expected:
-        return all_pairs_seen, clean_collection, True, "🟢", "MARKET CLOSED"
-    status_icon = "🟢" if clean_collection else "🟠"
-    status_text = "NORMAL" if clean_collection else "REVIEW REQUIRED"
-    return all_pairs_seen, clean_collection, False, status_icon, status_text
-
-
-def _render_report_lines(
-    *,
-    day: str,
-    online: bool,
-    lifecycle: str,
-    release: str,
-    runtime_instance: str,
-    watcher_cycles: set[str],
-    pair_scans: Counter[str],
-    pair_qualified: Counter[str],
-    qualified: list[dict[str, Any]],
-    delivered_identities: set[tuple[str, str, str, str]],
-    delivery_failures: int,
-    all_pairs_seen: bool,
-    clean_collection: bool,
-    market_closed_expected: bool,
-    status_icon: str,
-    status_text: str,
-    issues: list[str],
-) -> list[str]:
-    lines = [
-        "📊 BOTA · DAILY MARKET REPORT",
-        f"{_day_label(day)} · UTC",
-        "",
-        f"{status_icon} SYSTEM STATUS",
-        f"Runtime: {'ONLINE' if online else lifecycle or 'UNKNOWN'}",
-        f"Market-open watcher cycles: {len(watcher_cycles)}",
-        f"Release: {release[:12] if release != 'unknown' else 'unknown'}",
-        "",
-        "📈 PAIR ACTIVITY",
-        *_pair_activity_lines(pair_scans, pair_qualified),
-        "",
-        "🎯 SIGNALS",
-        f"Qualified setups: {len(qualified)}",
-        f"Telegram confirmed: {len(delivered_identities)}",
-    ]
-    if delivery_failures:
-        lines.append(f"Delivery issues: {delivery_failures}")
-
-    lines.extend(["", "🧾 SESSION SUMMARY"])
-    lines.extend(
-        _session_summary_lines(
-            clean_collection=clean_collection,
-            market_closed_expected=market_closed_expected,
-            qualified=qualified,
-            delivered_count=len(delivered_identities),
-        )
-    )
-    lines.extend(
-        [
-            "",
-            "⚙️ DATA QUALITY",
-            (
-                "All 3 pairs observed: N/A (market closed)"
-                if market_closed_expected
-                else f"All 3 pairs observed: {'YES' if all_pairs_seen else 'NO'}"
-            ),
-            f"Runtime issues: {'None observed' if not issues else '; '.join(issues)}",
-            f"Runtime instance: {runtime_instance[:8] if runtime_instance != 'unknown' else 'unknown'}",
-            "",
-            f"BOTA • STATUS: {status_text}",
-        ]
-    )
-    return lines
+def _coverage(events, cycles, scans):
+    """Check each completed cycle once per pair, including stale decisions."""
+    recorded = {pair: set() for pair in PAIRS}
+    stale = {pair: set() for pair in PAIRS}
+    for event in events:
+        pair = event.get("pair")
+        if event.get("event_type") != "decision" or pair not in PAIRS:
+            continue
+        cycle = str(event.get("cycle_id") or "")
+        if event.get("outcome") == "candle_stale":
+            stale[pair].add(cycle or str(event.get("timestamp_utc")))
+        elif cycle in cycles and event.get("alerts_csv_persisted") is True:
+            recorded[pair].add(cycle)
+    lines, issues = [], []
+    expected = len(cycles)
+    for pair in PAIRS:
+        count = len(recorded[pair])
+        label = _pair_display(pair)
+        lines.append(f"{label} · {count}/{expected} evaluated · {len(stale[pair])} stale")
+        if count != expected:
+            issues.append(f"{label} missing {expected - count} evaluations")
+        if scans[pair] != count:
+            issues.append(f"{label} alert log mismatch ({scans[pair]} rows)")
+    if any(stale.values()):
+        issues.append("stale prices skipped")
+    return lines, issues
 
 
 def build_report(
@@ -365,52 +282,81 @@ def build_report(
     alerts: list[dict[str, Any]],
     events: list[dict[str, Any]],
     health: dict[str, Any],
+    shadow_directory: Path | None = None,
 ) -> str:
-    pair_scans = Counter(row["pair"] for row in alerts if row["pair"] in PAIRS)
+    scans = Counter(row["pair"] for row in alerts if row["pair"] in PAIRS)
     qualified = _unique_signals(alerts)
-    pair_qualified = Counter(row["pair"] for row in qualified)
-    watcher_cycles = _watcher_cycle_ids(events)
-    delivered_identities, delivery_failures = _delivery_stats(events)
-    online, lifecycle, release, runtime_instance = _runtime_snapshot(health)
-    (
-        all_pairs_seen,
-        clean_collection,
-        market_closed_expected,
-        status_icon,
-        status_text,
-    ) = _collection_status(
-        day=day,
-        online=online,
-        pair_scans=pair_scans,
-        watcher_cycles=watcher_cycles,
-        delivery_failures=delivery_failures,
-    )
-    issues = _quality_issues(
-        online=online,
-        watcher_cycles=watcher_cycles,
-        pair_scans=pair_scans,
-        delivery_failures=delivery_failures,
-        market_closed_expected=market_closed_expected,
-    )
-    lines = _render_report_lines(
-        day=day,
-        online=online,
-        lifecycle=lifecycle,
-        release=release,
-        runtime_instance=runtime_instance,
-        watcher_cycles=watcher_cycles,
-        pair_scans=pair_scans,
-        pair_qualified=pair_qualified,
-        qualified=qualified,
-        delivered_identities=delivered_identities,
-        delivery_failures=delivery_failures,
-        all_pairs_seen=all_pairs_seen,
-        clean_collection=clean_collection,
-        market_closed_expected=market_closed_expected,
-        status_icon=status_icon,
-        status_text=status_text,
-        issues=issues,
-    )
+    tiers = Counter(row.get("tier") for row in qualified)
+    unknown = len(qualified) - tiers["GREEN"] - tiers["YELLOW"]
+    cycles = _watcher_cycle_ids(events)
+    delivered, failures = _delivery_stats(events)
+    online, lifecycle, release, instance = _runtime_snapshot(health)
+    coverage, issues = _coverage(events, cycles, scans)
+    closed = (online and _is_weekend(day) and not cycles and not scans
+              and not issues and not failures and not delivered and not qualified)
+    if not online:
+        issues.append("runtime not proven online")
+    if not closed:
+        if not cycles:
+            issues.append("no market-open watcher completion")
+        missing = [pair for pair in PAIRS if not scans[pair]]
+        if missing:
+            issues.append("missing pair activity: " + ", ".join(missing))
+    if failures:
+        issues.append(f"Telegram delivery failures: {failures}")
+    if unknown:
+        issues.append(f"unclassified setups: {unknown}")
+
+    status = "REVIEW REQUIRED" if issues else "MARKET CLOSED" if closed else "NORMAL"
+    lines = [
+        "📊 BOTA · DAILY MARKET REPORT",
+        f"{_day_label(day)} · UTC",
+        "",
+        ("🟠" if issues else "🟢") + " SYSTEM STATUS",
+        f"Runtime: {'ONLINE' if online else lifecycle or 'UNKNOWN'}",
+        f"Market-open watcher cycles: {len(cycles)}",
+        f"Release: {release[:12]}",
+        "",
+        "📈 PAIR ACTIVITY",
+    ]
+    if closed:
+        lines.append("Market closed · no scans expected")
+    else:
+        for pair, line in zip(PAIRS, coverage):
+            counts = Counter(r.get("tier") for r in qualified if r["pair"] == pair)
+            if counts:
+                line += f" · {counts['GREEN']} actionable · {counts['YELLOW']} watchlist"
+            lines.append(line)
+    lines.extend([
+        "",
+        "🎯 UNIQUE SETUPS",
+        f"Actionable setups: {tiers['GREEN']}",
+        f"Watchlist setups: {tiers['YELLOW']}",
+        f"Telegram confirmations (all alerts): {len(delivered)}",
+    ])
+    if qualified:
+        for tier, name in (("GREEN", "Actionable"), ("YELLOW", "Watchlist")):
+            sides = Counter(r["direction"] for r in qualified if r.get("tier") == tier)
+            if sides:
+                lines.append(f"{name} · {sides['BUY']} BUY · {sides['SELL']} SELL")
+    elif closed:
+        lines.append("No trading signal evaluation required.")
+    elif not issues:
+        lines.append("0 signals. All recorded cycles had coverage for all three pairs.")
+    else:
+        lines.append("No qualified setups recorded. Review data coverage.")
+    if shadow_directory is not None:
+        lines.extend(["", _shadow_summary(day, shadow_directory)])
+    lines.extend([
+        "",
+        "⚙️ DATA QUALITY",
+        "All 3 pairs observed: " + ("N/A (market closed)" if closed else
+                                    "YES" if all(scans[p] for p in PAIRS) else "NO"),
+        "Runtime issues: " + ("; ".join(issues) if issues else "None observed"),
+        f"Runtime instance: {instance[:8]}",
+        "",
+        f"BOTA • STATUS: {status}",
+    ])
     return "\n".join(lines)
 
 
@@ -467,7 +413,10 @@ def main() -> int:
     alerts = read_alerts(mutable_root / "logs" / "alerts.csv", day)
     events = read_pipeline_events(mutable_root / "logs" / "pipeline_events.jsonl", day)
     health = _health(mutable_root)
-    report = build_report(day=day, alerts=alerts, events=events, health=health)
+    report = build_report(
+        day=day, alerts=alerts, events=events, health=health,
+        shadow_directory=Path("/var/lib/bota-overlap-shadow"),
+    )
     print(report)
 
     if not args.send or os.environ.get("DAILY_SUMMARY_SEND", "1") == "0":
